@@ -1,12 +1,13 @@
 import os
 import urllib.parse
+from collections import namedtuple
 
+import paho.mqtt.publish as publish
 import requests
 import tabulate
 from bs4 import BeautifulSoup
-from collections import namedtuple
 
-Game = namedtuple("Game", ("id", "home", "away", "quotes"))
+Game = namedtuple("Game", ("id", "home", "away", "quotes", "finished"))
 Prediction = namedtuple("Prediction", ("game", "home", "away"))
 
 
@@ -14,9 +15,27 @@ def main():
     username = os.environ["KICKTIPP_USER"]
     password = os.environ["KICKTIPP_PASSWORD"]
     tipprunde = os.environ["KICKTIPP_TIPPRUNDE"]
+    prediction_strategy = os.environ["PREDICTION_STRATEGY"]
 
-    kicktipp = Kicktipp(username, password, tipprunde)
-    kicktipp.tipp(PredictionStrategy())
+    try:
+        kicktipp = Kicktipp(username, password, tipprunde)
+
+        if prediction_strategy == "quote":
+            strategy = PredictionStrategyQuote()
+        elif prediction_strategy == "anti-quote":
+            strategy = PredictionStrategyAntiQuote()
+        elif prediction_strategy == "fixed":
+            strategy = PredictionStrategyFixed()
+        else:
+            strategy = PredictionStrategyQuote()
+
+        kicktipp.tipp(strategy)
+
+    except Exception as error:
+        print(f"execution failed: {error}")
+        publish.single("kicktipp/info", "error", hostname="192.168.0.68")
+    else:
+        publish.single("kicktipp/info", "success", hostname="192.168.0.68")
 
 
 class Kicktipp:
@@ -29,7 +48,8 @@ class Kicktipp:
         self._client.login(self._username, self._password)
         tipper_id, tippsaison_id, games = self._client.get_tippabgabe()
 
-        predictions = [predicition_strategy.predict_game(game) for game in games]
+        # predict only games that are not yet finished and have valid quotes
+        predictions = [predicition_strategy.predict_game(game) for game in games if not game.finished and len(game.quotes) == 3]
         self.print_predictions(predictions)
 
         success = self._client.send_predictions(predictions, tipper_id, tippsaison_id)
@@ -42,7 +62,7 @@ class Kicktipp:
         print(table)
 
 
-class PredictionStrategy:
+class PredictionStrategyQuote:
     def __init__(self, base=5):
         self._base = base
 
@@ -54,6 +74,32 @@ class PredictionStrategy:
 
         home_goals = int(self._base * home)
         away_goals = int(self._base * away)
+
+        return Prediction(game, home_goals, away_goals)
+
+
+class PredictionStrategyAntiQuote:
+    def predict_game(self, game: Game) -> Prediction:
+        strategy_quote = PredictionStrategyQuote()
+        result = strategy_quote.predict_game(game)
+
+        return Prediction(game, result.away, result.home)
+
+
+class PredictionStrategyFixed:
+    def __init__(self, winner=2, looser=1):
+        self._winner = winner
+        self._looser = looser
+
+    def predict_game(self, game: Game) -> Prediction:
+        home, draw, away = game.quotes
+
+        if home < away:
+            home_goals, away_goals = self._winner, self._looser
+        elif away < home:
+            home_goals, away_goals = self._looser, self._winner
+        else:
+            home_goals, away_goals = self._looser, self._looser
 
         return Prediction(game, home_goals, away_goals)
 
@@ -79,6 +125,7 @@ class Client:
             "_charset_": "UTF-8"
         }
         response = self._session.post(self._login_url, headers=self._headers, data=self._to_form_data(data))
+
 
     def get_tippabgabe(self):
         # request tippabgabe site
@@ -121,12 +168,19 @@ class Client:
 
     def _parse_game(self, table_row) -> Game:
         table_data = table_row.find_all("td")
-        game_id = table_data[3].find_all("input")[0].get("id")[15:-14]
+
         home = table_data[1].text
         away = table_data[2].text
-        quotes = tuple(float(n.strip()) for n in table_data[4].text.removeprefix("Quote: ").split('/'))
+        quotes = tuple(float(q.text) for q in table_data[4].find_all("span", {"class": "quote-text"}))
 
-        return Game(game_id, home, away, quotes)
+        if ("nichttippbar" in table_data[3]["class"]):
+            game_id = "done"
+            finished = True
+        else:
+            game_id = table_data[3].find_all("input")[0].get("id")[15:-14]
+            finished = False
+
+        return Game(game_id, home, away, quotes, finished)
 
 
 if __name__ == '__main__':
